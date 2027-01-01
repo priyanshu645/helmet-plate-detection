@@ -721,7 +721,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train CustomGridDetector on YOLO or COCO multi-class datasets."
     )
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        nargs="+",
+        default=[DEFAULT_DATA_DIR],
+        help="One or more dataset directories (each with its own data.yaml or COCO JSON).",
+    )
     parser.add_argument("--format", choices=["auto", "yolo", "coco"], default="auto")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--plot-path", type=Path, default=DEFAULT_PLOT_PATH)
@@ -750,30 +756,81 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return args
 
 
+def _count_boxes_by_class(
+    samples: Sequence[Tuple[Path, List[Tuple[int, float, float, float, float]]]],
+) -> Dict[str, int]:
+    counts: Dict[str, int] = {name: 0 for name in DETECTOR_CLASSES}
+    for _, boxes in samples:
+        for cls_id, *_ in boxes:
+            if 0 <= cls_id < len(DETECTOR_CLASSES):
+                counts[DETECTOR_CLASSES[cls_id]] += 1
+    return counts
+
+
+def _resolve_dataset_root(data_dir: Path) -> Path:
+    """Handle Kaggle zip extractions that wrap data.yaml/train inside one extra subfolder."""
+    if not data_dir.is_dir():
+        return data_dir
+    if (
+        (data_dir / "data.yaml").is_file()
+        or (data_dir / "train").is_dir()
+        or (data_dir / "images").is_dir()
+        or list(data_dir.glob("*_annotations.coco.json"))
+    ):
+        return data_dir
+    subdirs = [d for d in sorted(data_dir.iterdir()) if d.is_dir()]
+    if len(subdirs) == 1:
+        sub = subdirs[0]
+        if (
+            (sub / "data.yaml").is_file()
+            or (sub / "train").is_dir()
+            or (sub / "images").is_dir()
+            or list(sub.rglob("_annotations.coco.json"))
+        ):
+            return sub
+    return data_dir
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     set_seed(args.seed)
     device = get_device()
     print(f"[INFO] Device: {device}")
 
+    train_samples: List[Tuple[Path, List[Tuple[int, float, float, float, float]]]] = []
+    val_samples: List[Tuple[Path, List[Tuple[int, float, float, float, float]]]] = []
+    formats_seen: List[str] = []
+
     try:
-        train_samples, val_samples, fmt = load_dataset_splits(
-            data_dir=args.data_dir,
-            dataset_format=args.format,
-            val_split=args.val_split,
-            seed=args.seed,
-        )
+        for raw_dir in args.data_dir:
+            ds_dir = _resolve_dataset_root(raw_dir)
+            tr, va, ds_fmt = load_dataset_splits(
+                data_dir=ds_dir,
+                dataset_format=args.format,
+                val_split=args.val_split,
+                seed=args.seed,
+            )
+            train_samples.extend(tr)
+            val_samples.extend(va)
+            formats_seen.append(ds_fmt.upper())
+            ds_counts = _count_boxes_by_class(tr + va)
+            print(
+                f"[INFO] Dataset '{ds_dir.name}' ({ds_fmt.upper()}) | "
+                f"train={len(tr)} | val={len(va)} | boxes={ds_counts}"
+            )
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
+    fmt = "+".join(sorted(set(formats_seen)))
     grid_size = max(1, args.input_size // 32)
+    total_counts = _count_boxes_by_class(train_samples + val_samples)
     print(
-        f"[INFO] Loaded {fmt.upper()} dataset from {args.data_dir} | "
-        f"train={len(train_samples)} | val={len(val_samples)} | "
+        f"[INFO] Combined ({fmt}) | train={len(train_samples)} | val={len(val_samples)} | "
         f"input={args.input_size}x{args.input_size} | grid={grid_size}x{grid_size} | "
         f"classes={DETECTOR_CLASSES}"
     )
+    print(f"[INFO] Combined box counts: {total_counts}")
 
     train_ds = GridDetectionDataset(train_samples, input_size=args.input_size, grid_size=grid_size, augment=True)
     val_ds = GridDetectionDataset(val_samples, input_size=args.input_size, grid_size=grid_size, augment=False)
