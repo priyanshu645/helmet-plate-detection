@@ -1,14 +1,16 @@
-# Helmet & Number Plate Detection (From Scratch)
+# Helmet, Number Plate & Triple-Riding Detection (From Scratch)
 
-A modular, full-stack Python project for detecting motorcycle helmet compliance and reading Indian license plates **without YOLO, Ultralytics, EasyOCR, Tesseract, or any pre-trained object detectors / OCR libraries**.
+A modular, full-stack Python project for multi-class motorcycle safety enforcement — **without YOLO, Ultralytics, EasyOCR, Tesseract, or any pretrained backbones/external detectors**.
 
-## Tech Stack
+## What's Included
 
-- **PyTorch**: Parameterized `CustomHelmetCNN` reused for both helmet classification (3-channel, 2 classes) and character recognition (1-channel, 36 classes).
-- **Pure NumPy**: `GreyWolfOptimizer` (GWO) tracking alpha, beta, and delta wolves with linear decay of `a` from `2` to `0`.
-- **OpenCV**: Bilateral filtering, Canny edges, morphological closing, aspect-ratio plate localization (1.2–5.5 for single-line and two-line Indian rear plates), adaptive-threshold character segmentation, and MOG2 background subtraction for video.
-- **Flask**: REST upload endpoint (`/predict`) and status API (`/api/status`).
-- **HTML / CSS / JS**: Responsive dark-mode dashboard with drag-and-drop uploads, side-by-side comparison, result cards, and GWO convergence visualization.
+- **PyTorch (`detector_model.py`)**: From-scratch `CustomGridDetector` (`320×320` RGB → 5 `Conv + BatchNorm + SiLU + MaxPool` stages → `10×10` grid predicting `[obj, tx, ty, w, h]` + 5 class logits: `motorcycle`, `person`, `helmet`, `no_helmet`, `number_plate`).
+- **PyTorch (`cnn_model.py`)**: Parameterized `CustomHelmetCNN` reused for optional secondary helmet verification (`best_helmet_cnn.pth`) and 1-channel, 36-class plate character OCR (`best_char_cnn.pth`).
+- **Pure NumPy (`gwo.py`)**: `GreyWolfOptimizer` (GWO) used both for helmet CNN tuning (`train_helmet_gwo.py`) and optional detector loss/LR/dropout tuning (`train_detector.py --tune-gwo`).
+- **OpenCV (`plate_pipeline.py`)**: Bilateral filter, Canny edges, morphological closing, aspect-ratio plate localization (`1.2–5.5`), and adaptive-threshold row-wise `32×32` character segmentation.
+- **Detection & Violation Pipeline (`detection_pipeline.py`)**: Grid decoding, per-class `torchvision.ops.nms(iou_threshold=0.45)`, color-coded bounding boxes for all 5 classes, expanded upward motorcycle association region, **No Helmet** + **Triple Riding (`>2 riders`)** violation checks, plate OCR association, and Indian license plate regex post-processing (`^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$`, fixing `0↔O`, `1↔I`, `8↔B`, `5↔S`, etc.).
+- **SQLite Violation Log (`violation_log.py`)**: Persists every detected violation linked to its registration number (`violations.db`) with CSV export.
+- **Flask + Dark-Mode UI (`app.py`, `templates/index.html`, `static/`)**: Upload images/videos, inspect color-coded boxes, per-motorcycle violation cards, full plate table, violation log with CSV export, and the GWO convergence curve.
 
 ## Project Structure
 
@@ -17,16 +19,17 @@ helmet_plate_detection/
 ├── requirements.txt
 ├── gwo.py                  # Pure NumPy Grey Wolf Optimizer
 ├── cnn_model.py            # Parameterized CustomHelmetCNN + checkpoint helpers
+├── detector_model.py       # From-scratch 5-stage CustomGridDetector (320x320 -> 10x10)
 ├── plate_pipeline.py       # OpenCV plate ROI finder & character segmenter
-├── train_helmet_gwo.py     # GWO hyperparameter search + 15-epoch helmet CNN training
-├── train_char_cnn.py       # 1-channel, 36-class character CNN training
-├── inference.py            # Reusable detector class + CLI (--image / --video)
-├── app.py                  # Flask backend API & web server
-├── templates/
-│   └── index.html          # Dark-mode dashboard
-├── static/
-│   ├── style.css
-│   └── app.js
+├── detection_pipeline.py   # Grid decode, per-class NMS, association, regex OCR, drawing
+├── violation_log.py        # SQLite violation logger + CSV export
+├── train_detector.py       # Multi-part loss trainer (YOLO/COCO, CUDA AMP, --tune-gwo)
+├── train_helmet_gwo.py     # Optional secondary helmet CNN trainer with GWO
+├── train_char_cnn.py       # 1-channel, 36-class character CNN trainer
+├── inference.py            # Single-image / MOG2 video CLI
+├── app.py                  # Flask API & dashboard backend
+├── templates/index.html
+├── static/{style.css,app.js,sample_rider.jpg}
 └── README.md
 ```
 
@@ -34,72 +37,51 @@ helmet_plate_detection/
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate     # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-> CUDA is auto-detected everywhere via `cnn_model.get_device()`, falling back cleanly to CPU when no GPU is present.
+## Training `best_detector.pth` on Kaggle GPU (T4)
 
-## Expected Dataset Layout
+1. Create a Kaggle notebook with **Accelerator → GPU T4 x2** (or T4).
+2. Upload the project files (`gwo.py`, `cnn_model.py`, `detector_model.py`, `train_detector.py`) or clone your GitHub repo inside Kaggle:
+   ```bash
+   !git clone https://github.com/priyanshu645/helmet-plate-detection.git
+   %cd helmet-plate-detection
+   ```
+3. Attach a multi-class helmet/motorcycle/plate dataset in **either**:
+   - **YOLO `.txt` format** (`images/train` + `labels/train`, `train/images` + `train/labels`, or flat `images/` + `labels/`, with optional `data.yaml`)
+   - **COCO JSON format** (`train/_annotations.coco.json` + `valid/_annotations.coco.json`, or a single JSON file — split automatically if needed)
+   Class aliases like `motorbike`, `bike`, `rider`, `with_helmet`, `without_helmet`, `license_plate` are automatically mapped to:
+   `["motorcycle", "person", "helmet", "no_helmet", "number_plate"]`.
+4. Run training (`argparse.parse_known_args()` is used so Kaggle/Jupyter flags never error):
+   ```bash
+   # Fast baseline training (CUDA AMP enabled automatically on T4)
+   !python train_detector.py \
+       --data-dir /kaggle/input/<your-dataset-folder> \
+       --epochs 50 \
+       --batch-size 32 \
+       --output best_detector.pth
 
-Place your training datasets under `data/`:
+   # Optional: tune [log10_lr, lambda_box, lambda_noobj, dropout] with GWO first
+   !python train_detector.py \
+       --data-dir /kaggle/input/<your-dataset-folder> \
+       --tune-gwo \
+       --wolves 5 --iterations 4 --search-epochs 3 \
+       --epochs 50 --batch-size 32 \
+       --output best_detector.pth
+   ```
+5. Download `best_detector.pth` (and optionally `static/gwo_convergence.png` + `static/gwo_results.json`) from Kaggle's `/kaggle/working/` output and place them in your local `helmet_plate_detection/` folder.
 
-```text
-data/
-├── helmet/
-│   ├── helmet/         # Rider images wearing a helmet
-│   └── no_helmet/      # Rider images without a helmet
-└── chars/
-    ├── 0/
-    ├── 1/
-    ├── ...
-    ├── 9/
-    ├── A/
-    ├── ...
-    └── Z/
-```
-
-## Training the Models
-
-### 1. Helmet Classifier with Grey Wolf Optimization
-
-Runs 5 wolves for 4 iterations (3 fast epochs per wolf) over `[log10_lr, c1, c2, dropout]` using validation loss as fitness, saves the convergence curve to `static/gwo_convergence.png`, then trains the winning architecture for 15 epochs and saves `best_helmet_cnn.pth`.
+## Training Character OCR & Optional Helmet Verifier
 
 ```bash
+# 1-channel, 36-class OCR model -> best_char_cnn.pth
+python train_char_cnn.py
+
+# Optional secondary head verifier -> best_helmet_cnn.pth
 python train_helmet_gwo.py
 ```
-
-Optional CLI overrides:
-
-```bash
-python train_helmet_gwo.py --wolves 5 --iterations 4 --search-epochs 3 --final-epochs 15 --img-size 96
-```
-
-### 2. Plate Character OCR CNN
-
-Trains the 1-channel, 36-class `CustomHelmetCNN` on `data/chars/` and saves `best_char_cnn.pth`.
-
-```bash
-python train_char_cnn.py
-```
-
-Optional CLI overrides:
-
-```bash
-python train_char_cnn.py --epochs 20 --batch-size 64 --lr 0.001
-```
-
-## CLI Inference
-
-```bash
-# Single image
-python inference.py --image path/to/rider.jpg
-
-# Traffic video (uses MOG2 background subtraction; top 30% head ROI, bottom 30% plate ROI)
-python inference.py --video path/to/traffic.mp4
-```
-
-Annotated outputs are saved to `outputs/`.
 
 ## Running the Web Dashboard
 
@@ -107,11 +89,12 @@ Annotated outputs are saved to `outputs/`.
 python app.py
 ```
 
-Open `http://127.0.0.1:5000` in your browser. If `best_helmet_cnn.pth` or `best_char_cnn.pth` have not been trained yet, the UI displays a clear banner and still previews OpenCV number plate localization without crashing.
-
-### API Endpoints
+Open `http://127.0.0.1:5000`. Key endpoints:
 
 - `GET /` — Dark-mode dashboard
-- `GET /api/status` — Device, model readiness, and GWO plot metadata
-- `POST /api/reload-models` — Reload `.pth` checkpoints without restarting the server
-- `POST /predict` — Multipart form upload (`file`) returning JSON predictions and annotated media URLs
+- `GET /api/status` — Device, loaded models, violation log count, and GWO plot metadata
+- `POST /api/reload-models` — Reload `.pth` checkpoints without restarting
+- `POST /predict` — Upload image/video for multi-class detection, association, OCR, and logging
+- `GET /api/violations` — Recent SQLite violation log records
+- `GET /api/violations/export` — Download `violations_log.csv`
+- `POST /api/violations/clear` — Clear stored violations

@@ -10,11 +10,13 @@ env/
 *.pth
 data/
 
-# Runtime generated uploads & annotated outputs
+# Runtime generated uploads, outputs & violation log DB
 uploads/*
 !uploads/.gitkeep
 outputs/*
 !outputs/.gitkeep
+*.db
+*.db-journal
 
 # OS & editor files
 .DS_Store
